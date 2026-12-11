@@ -5,7 +5,7 @@
 
 PAK="$SDCARD_PATH/Tools/$PLATFORM/Battery Care.pak"
 PIDFILE="/tmp/battery-care-daemon.pid"
-REGS="/sys/kernel/debug/regmap/6-0034/registers"
+AXP_REG="/sys/class/axp/axp_reg"   # "0x19" selects reg 0x19, "0x19VV" writes it
 
 if [ ! -d "$PAK" ]; then
     # Pak was uninstalled. Clean up.
@@ -14,12 +14,10 @@ if [ ! -d "$PAK" ]; then
         [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
         rm -f "$PIDFILE"
     fi
-    if [ -f "$REGS" ]; then
-        val=$(grep '^19:' "$REGS" 2>/dev/null | awk '{print $2}')
-        if [ -n "$val" ]; then
-            new=$(( 0x$val | 2 ))
-            printf '19 %02x\n' "$new" > "$REGS" 2>/dev/null
-        fi
+    # Re-enable the charger (reg 0x19 bit 1). Inline: the pak's pmic.sh is gone.
+    if echo 0x19 > "$AXP_REG" 2>/dev/null; then
+        val=$(sed -n 's/^REG\[0x19\]=0x\([0-9a-fA-F]*\)$/\1/p' "$AXP_REG" 2>/dev/null)
+        [ -n "$val" ] && printf '0x19%02x\n' "$(( 0x$val | 2 ))" > "$AXP_REG" 2>/dev/null
     fi
     rm -f "$0"
     exit 0

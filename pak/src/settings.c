@@ -43,7 +43,9 @@ typedef enum {
 
 #define CAP_PATH        "/sys/class/power_supply/axp2202-battery/capacity"
 #define USB_ONLINE_PATH "/sys/class/power_supply/axp2202-usb/online"
-#define REGS_PATH       "/sys/kernel/debug/regmap/6-0034/registers"
+/* "0xRR" selects a register, then a read prints "REG[0xRR]=0xVV". Works on the
+ * Brick and H700 (H700's regmap debugfs file is read-only). */
+#define AXP_REG_PATH    "/sys/class/axp/axp_reg"
 
 static int read_int_file(const char *path) {
     FILE *fp = fopen(path, "r");
@@ -54,21 +56,29 @@ static int read_int_file(const char *path) {
     return v;
 }
 
-/* Parse the regmap debugfs dump for two registers: 0x19 and 0x01.
- * Returns 0 on success, -1 on read failure. */
-static int read_pmic_regs(int *reg19, int *comm_stat1) {
-    *reg19 = -1; *comm_stat1 = -1;
-    FILE *fp = fopen(REGS_PATH, "r");
-    if (!fp) return -1;
-    char line[64];
-    while (fgets(line, sizeof(line), fp)) {
-        if (line[0] == '1' && line[1] == '9' && line[2] == ':')
-            *reg19 = (int)strtol(line + 3, NULL, 16);
-        else if (line[0] == '0' && line[1] == '1' && line[2] == ':')
-            *comm_stat1 = (int)strtol(line + 3, NULL, 16);
-        if (*reg19 >= 0 && *comm_stat1 >= 0) break;
+/* One PMIC register, or -1 on failure. The selection is shared with the daemon,
+ * so a reply for another register is retried. */
+static int read_pmic_reg(unsigned reg) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        FILE *fp = fopen(AXP_REG_PATH, "w");
+        if (!fp) return -1;
+        int ok = fprintf(fp, "0x%x\n", reg) > 0;
+        if (fclose(fp) != 0 || !ok) return -1;
+
+        fp = fopen(AXP_REG_PATH, "r");
+        if (!fp) return -1;
+        unsigned got, val;
+        int n = fscanf(fp, "REG[%x]=%x", &got, &val);
+        fclose(fp);
+        if (n == 2 && got == reg) return (int)(val & 0xff);
     }
-    fclose(fp);
+    return -1;
+}
+
+/* Reg 0x19 (charger enable) and 0x01 (COMM_STAT1). Returns 0, or -1 on failure. */
+static int read_pmic_regs(int *reg19, int *comm_stat1) {
+    *reg19      = read_pmic_reg(0x19);
+    *comm_stat1 = read_pmic_reg(0x01);
     return (*reg19 >= 0 && *comm_stat1 >= 0) ? 0 : -1;
 }
 

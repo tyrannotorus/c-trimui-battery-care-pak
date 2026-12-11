@@ -11,7 +11,6 @@
 
 set -u
 
-REGS="/sys/kernel/debug/regmap/6-0034/registers"
 CAP_FILE="/sys/class/power_supply/axp2202-battery/capacity"
 USB_FILE="/sys/class/power_supply/axp2202-usb/online"
 PIDFILE="/tmp/battery-care-daemon.pid"
@@ -19,15 +18,15 @@ PIDFILE="/tmp/battery-care-daemon.pid"
 POLL_SECONDS=30
 HYST=5                   # re-enable when cap <= TARGET - HYST
 TARGET_OFF=100           # target == 100 means "no cap"
-CHARGER_BIT=2            # reg 0x19 bit 1
 
 # Pluggable cfg path. NextUI exports USERDATA_PATH; fall back when invoked by hand.
-: "${USERDATA_PATH:=/mnt/SDCARD/.userdata/tg5040}"
+: "${USERDATA_PATH:=/mnt/SDCARD/.userdata/${PLATFORM:-tg5040}}"
 CFG="$USERDATA_PATH/Battery Care/settings.cfg"
 
 # Our own pak directory (parent of daemon/). Resolved once at startup while it
 # still exists; we stat it each tick to self-terminate if the user uninstalls.
 PAK_DIR=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
+. "$PAK_DIR/pmic.sh"
 
 TARGET=$TARGET_OFF
 SLEEP_PID=""
@@ -40,24 +39,20 @@ log() {
     printf '[battery-care-daemon] %s %s\n' "$(date '+%H:%M:%S')" "$*" >&2
 }
 
-# Read reg 0x19 as a decimal integer.
-read_reg19() {
-    val=$(grep '^19:' "$REGS" 2>/dev/null | awk '{print $2}')
-    [ -z "$val" ] && { echo ""; return 1; }
-    printf '%d\n' "$((0x$val))"
-}
-
-write_reg19() {
-    new=$1
-    printf '19 %02x\n' "$new" > "$REGS" 2>/dev/null
+# Write reg 0x19 (was $1, now $2) and log it as $3.
+set_reg19() {
+    if reg19_write "$2"; then
+        log "$3 (0x19 $(printf 0x%02x "$1")->$(printf 0x%02x "$2"))"
+    else
+        log "$3 FAILED: $AXP_REG rejected 0x19=$(printf 0x%02x "$2")"
+    fi
 }
 
 restore_charger() {
-    cur=$(read_reg19) || { log "restore: cannot read reg 0x19"; return; }
-    new=$(( cur | CHARGER_BIT ))
-    if [ "$cur" -ne "$new" ]; then
-        write_reg19 "$new"
-        log "restore: 0x19 $(printf 0x%02x $cur) -> $(printf 0x%02x $new)"
+    if change=$(charger_restore); then
+        [ -n "$change" ] && log "restore: 0x19 $change"
+    else
+        log "restore FAILED: cannot set the charger bit through $AXP_REG"
     fi
 }
 
@@ -99,10 +94,10 @@ trap on_sigterm INT TERM
 # --- preflight ----------------------------------------------------------------
 
 if [ "$(id -u)" -ne 0 ]; then
-    log "must run as root (need to write $REGS)"; exit 1
+    log "must run as root (need to write $AXP_REG)"; exit 1
 fi
-if [ ! -f "$REGS" ]; then
-    log "regmap debugfs not present at $REGS; is debugfs mounted?"; exit 1
+if ! reg19_read >/dev/null; then
+    log "cannot read reg 0x19 through $AXP_REG"; exit 1
 fi
 if [ ! -r "$CAP_FILE" ]; then
     log "capacity file missing at $CAP_FILE"; exit 1
@@ -133,20 +128,18 @@ while :; do
 
     cap=$(cat "$CAP_FILE" 2>/dev/null)
     usb=$(cat "$USB_FILE" 2>/dev/null)
-    cur=$(read_reg19) || cur=""
+    cur=$(reg19_read) || cur=""
 
     if [ -n "$cap" ] && [ -n "$usb" ] && [ -n "$cur" ]; then
         charger_on=$(( cur & CHARGER_BIT ))
 
         if [ "$usb" -eq 1 ]; then
             if [ "$cap" -ge "$TARGET" ] && [ "$charger_on" -ne 0 ]; then
-                new=$(( cur & ~CHARGER_BIT ))
-                write_reg19 "$new"
-                log "cap=${cap}% >= target=${TARGET}%, charger OFF (0x19 $(printf 0x%02x $cur)->$(printf 0x%02x $new))"
+                set_reg19 "$cur" $(( cur & ~CHARGER_BIT )) \
+                    "cap=${cap}% >= target=${TARGET}%, charger OFF"
             elif [ "$cap" -le $(( TARGET - HYST )) ] && [ "$charger_on" -eq 0 ]; then
-                new=$(( cur | CHARGER_BIT ))
-                write_reg19 "$new"
-                log "cap=${cap}% <= target-hyst=$((TARGET - HYST))%, charger ON (0x19 $(printf 0x%02x $cur)->$(printf 0x%02x $new))"
+                set_reg19 "$cur" $(( cur | CHARGER_BIT )) \
+                    "cap=${cap}% <= target-hyst=$((TARGET - HYST))%, charger ON"
             fi
         fi
     else

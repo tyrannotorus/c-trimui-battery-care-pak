@@ -1,10 +1,14 @@
 # Battery Care pak top-level orchestrator.
-# Cross-compiles batterycare.elf inside Docker using NextUI's workspace + the
-# tg5040 toolchain, then assembles build/Battery Care.pak/.
+# Cross-compiles batterycare.elf for each platform inside Docker using NextUI's
+# workspace, then assembles build/Battery Care.pak/ carrying every platform.
 
+PLATFORMS   := tg5040 h700
+# Only picks the Tools/<platform>/ folder for `make push`.
 PLATFORM    ?= tg5040
 # Pinned by digest (= :latest as of 2026-10-30, tg5040-toolchain d1a347d2).
-TG5040_IMG  := ghcr.io/loveretro/tg5040-toolchain@sha256:f131c6af64029a8723d0ce8d3c2682642f5f091b04714f6beedda9bec18477ab
+# Builds h700 too: NextUI's h700 toolchain is this compiler and TrimUI SDK
+# sysroot plus a patched SDL2, which the device's NextUI supplies at runtime.
+TOOLCHAIN_IMG := ghcr.io/loveretro/tg5040-toolchain@sha256:f131c6af64029a8723d0ce8d3c2682642f5f091b04714f6beedda9bec18477ab
 
 # The NextUI release the pak links against. libmsettings and the common UI
 # sources must match the NextUI on the device (.system/version.txt), so bump
@@ -18,7 +22,7 @@ PAK_DIR     := build/$(PAK_NAME)
 # uploaded artifact name equals pak.json's release_filename (Pak Store check).
 RELEASE_ZIP := Battery.Care.pak.zip
 
-.PHONY: all ext patch-readonly tg5040 pak pakz clean help
+.PHONY: all ext patch-readonly $(PLATFORMS) pak pakz push clean help
 
 all: pak
 
@@ -48,30 +52,36 @@ patch-readonly: ext
 	@grep -q 'read-only consumer' $(NEXTUI_DIR)/workspace/all/common/config.c || \
 		{ echo 'ERROR: CFG_sync read-only patch did not apply'; exit 1; }
 
-# Stage our src/ and res/ into the workspace, then build libmsettings + the elf.
-# Runs as root (libmsettings installs its header into the image's PREFIX_LOCAL)
-# and hands the workspace back to the host user on exit.
-tg5040: ext patch-readonly
+# Stage our src/ and res/ into the workspace, then build the platform's
+# libmsettings + the elf. Runs as root (libmsettings installs its header into
+# the image's PREFIX_LOCAL) and hands the workspace back to the host user on exit.
+$(PLATFORMS): ext patch-readonly
 	cp -a src/. $(PAK_WS)/src/
 	cp -a res/. $(PAK_WS)/res/
 	docker run --rm \
 		-v "$(CURDIR)/$(NEXTUI_DIR)":/workspace \
-		-w /workspace $(TG5040_IMG) \
+		-w /workspace $(TOOLCHAIN_IMG) \
 		/bin/bash -c "set -e; trap 'chown -R $$(id -u):$$(id -g) /workspace' EXIT; \
-			cd workspace/tg5040/libmsettings && make >/dev/null && \
-			cp libmsettings.so /workspace/workspace/batterycare/ && \
-			cd ../../batterycare/src && make"
+			cd workspace/$@/libmsettings && make >/dev/null && \
+			mkdir -p /workspace/workspace/batterycare/lib/$@ && \
+			cp libmsettings.so /workspace/workspace/batterycare/lib/$@/ && \
+			cd ../../batterycare/src && make PLATFORM=$@"
 
-# Assemble installable .pak/ directory.
-pak: tg5040
+# Assemble installable .pak/ directory (launch.sh picks bin/ and lib/ by $PLATFORM).
+pak: $(PLATFORMS)
 	rm -rf "$(PAK_DIR)"
-	mkdir -p "$(PAK_DIR)/bin/$(PLATFORM)" "$(PAK_DIR)/lib/$(PLATFORM)" "$(PAK_DIR)/res" "$(PAK_DIR)/daemon" "$(PAK_DIR)/hooks"
-	cp $(PAK_WS)/bin/$(PLATFORM)/batterycare.elf "$(PAK_DIR)/bin/$(PLATFORM)/"
-	cp $(PAK_WS)/libmsettings.so                 "$(PAK_DIR)/lib/$(PLATFORM)/"
+	mkdir -p "$(PAK_DIR)/res" "$(PAK_DIR)/daemon" "$(PAK_DIR)/hooks"
+	for p in $(PLATFORMS); do \
+		mkdir -p "$(PAK_DIR)/bin/$$p" "$(PAK_DIR)/lib/$$p" && \
+		cp $(PAK_WS)/bin/$$p/batterycare.elf "$(PAK_DIR)/bin/$$p/" && \
+		cp $(PAK_WS)/lib/$$p/libmsettings.so "$(PAK_DIR)/lib/$$p/" && \
+		chmod +x "$(PAK_DIR)/bin/$$p/batterycare.elf" || exit 1; \
+	done
 	cp -a $(PAK_WS)/res/.                        "$(PAK_DIR)/res/"
 	cp launch.sh                                 "$(PAK_DIR)/launch.sh"
 	cp ../pak.json                               "$(PAK_DIR)/pak.json"
 	cp hook-handler.sh                           "$(PAK_DIR)/hook-handler.sh"
+	cp pmic.sh                                   "$(PAK_DIR)/pmic.sh"
 	cp installer.sh                              "$(PAK_DIR)/installer.sh"
 	cp daemon/battery-care-daemon.sh             "$(PAK_DIR)/daemon/"
 	cp hooks/boot.sh                             "$(PAK_DIR)/hooks/"
@@ -79,9 +89,8 @@ pak: tg5040
 	         "$(PAK_DIR)/hook-handler.sh" \
 	         "$(PAK_DIR)/installer.sh" \
 	         "$(PAK_DIR)/daemon/battery-care-daemon.sh" \
-	         "$(PAK_DIR)/hooks/boot.sh" \
-	         "$(PAK_DIR)/bin/$(PLATFORM)/batterycare.elf"
-	@echo "built $(PAK_DIR)/ — copy to SD_ROOT/Tools/$(PLATFORM)/"
+	         "$(PAK_DIR)/hooks/boot.sh"
+	@echo "built $(PAK_DIR)/ — copy to SD_ROOT/Tools/<platform>/"
 
 pakz: pak
 	cd build && rm -f "$(RELEASE_ZIP)" && \
@@ -92,7 +101,8 @@ z.close()"
 	@echo "built build/$(RELEASE_ZIP)"
 
 # Push the assembled pak to the device via adb (device must be in adb mode).
-# With several devices attached: make push ADB="adb -s SERIAL".
+# With several devices attached: make push ADB="adb -s SERIAL". For an H700
+# device add PLATFORM=h700.
 ADB ?= adb
 push: pak
 	$(ADB) shell "mkdir -p '/mnt/SDCARD/Tools/$(PLATFORM)/$(PAK_NAME)'"
@@ -101,13 +111,14 @@ push: pak
 
 clean:
 	rm -rf build
-	-rm -f $(PAK_WS)/bin/$(PLATFORM)/batterycare.elf $(PAK_WS)/libmsettings.so
+	-rm -rf $(PAK_WS)/bin $(PAK_WS)/lib $(PAK_WS)/libmsettings.so
 
 help:
 	@echo "Targets:"
 	@echo "  make ext       Clone NextUI source if missing"
 	@echo "  make tg5040    Build batterycare.elf + libmsettings.so inside Docker"
+	@echo "  make h700      Same, for Anbernic H700"
 	@echo "  make pak       Build + assemble build/$(PAK_NAME)/"
 	@echo "  make pakz      Build + zip"
-	@echo "  make push      Build + push to device via adb"
+	@echo "  make push      Build + push to device via adb (PLATFORM=h700 for H700)"
 	@echo "  make clean     Remove build artifacts"
