@@ -1,13 +1,16 @@
 {
   "name": "Battery Care",
-  "version": "v0.2.1",
+  "version": "v0.3.0",
   "type": "TOOL",
-  "description": "Cap charging at a user-set percentage to extend battery life on the TrimUI Brick.",
+  "description": "Cap charging at a user-set percentage to extend battery life on the TrimUI Brick and Anbernic H700 devices.",
   "author": "tyrannotorus",
   "repo_url": "https://github.com/tyrannotorus/c-trimui-battery-care-pak",
   "release_filename": "Battery.Care.pak.zip",
   "screenshots": [
     "screenshots/menu.png"
   ],
-  "platforms": ["tg5040"]
+  "platforms": ["tg5040", "h700"],
+  "changelog": {
+    "v0.3.0": "- Anbernic H700 support"
+  }
 }

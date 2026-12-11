@@ -11,9 +11,9 @@
 DIR="$(dirname "$0")"
 PIDFILE="/tmp/battery-care-daemon.pid"
 DAEMON="$DIR/daemon/battery-care-daemon.sh"
-REGS="/sys/kernel/debug/regmap/6-0034/registers"
+. "$DIR/pmic.sh"
 
-: "${USERDATA_PATH:=/mnt/SDCARD/.userdata/tg5040}"
+: "${USERDATA_PATH:=/mnt/SDCARD/.userdata/${PLATFORM:-tg5040}}"
 : "${LOGS_PATH:=$USERDATA_PATH/logs}"
 CFG="$USERDATA_PATH/Battery Care/settings.cfg"
 LOG="$LOGS_PATH/battery-care-daemon.log"
@@ -40,13 +40,9 @@ is_running() {
 
 get_pid() { [ -f "$PIDFILE" ] && cat "$PIDFILE" 2>/dev/null; }
 
-# Restore reg 0x19 bit 1 to 1 (charger enabled), preserving other bits.
+# Re-enable the charger (reg 0x19 bit 1), preserving the other bits.
 restore_charger() {
-    [ -f "$REGS" ] || return
-    val=$(grep '^19:' "$REGS" 2>/dev/null | awk '{print $2}')
-    [ -z "$val" ] && return
-    new=$(( 0x$val | 2 ))
-    printf '19 %02x\n' "$new" > "$REGS" 2>/dev/null
+    charger_restore >/dev/null || log "cannot set the charger bit through $AXP_REG"
 }
 
 start_daemon() {
